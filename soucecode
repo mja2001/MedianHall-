@@ -1,0 +1,1016 @@
+$addr = (Read-Host "Paste your g1... Gno address").Trim()
+if ($addr -notmatch '^g1[a-z0-9]{38}$') {
+    Write-Error "Invalid Gno address format (expected g1... 40 chars)."
+    exit 1
+}
+
+$root = Join-Path ([Environment]::GetFolderPath("Desktop")) "MedianHall-"
+New-Item -ItemType Directory -Force -Path "$root\p\schelling", "$root\r\medianhall" | Out-Null
+$utf8NoBom = New-Object System.Text.UTF8Encoding $false
+
+function Write-Clean($relPath, $body) {
+    $full = Join-Path $root $relPath
+    $text = $body.Replace("__ADDR__", $addr).Replace("`r`n", "`n")
+    [System.IO.File]::WriteAllText($full, $text, $utf8NoBom)
+}
+
+Write-Clean "p\schelling\gnomod.toml" @'
+module = "gno.land/p/__ADDR__/schelling"
+gno = "0.9"
+'@
+
+Write-Clean "p\schelling\schelling.gno" @'
+// Package schelling implements deterministic commit-reveal hashing,
+// input validation, and Schelling-point scoring helpers.
+package schelling
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"strconv"
+	"strings"
+)
+
+// Game modes and validation limits.
+const (
+	ModePlurality = "plurality"
+	ModeKeynesian = "keynesian"
+
+	MinOptions   = 2
+	MaxOptions   = 5
+	MaxPromptLen = 140
+	MaxOptionLen = 40
+	MinSaltLen   = 4
+	MaxSaltLen   = 64
+
+	MinPick int64 = 1
+	MaxPick int64 = 100
+)
+
+// CheckText trims whitespace and enforces non-empty, bounded, printable text.
+func CheckText(raw string, maxLen int, field string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > maxLen {
+		panic("schelling: " + field + " length out of range")
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b < 0x20 || b == 0x7f {
+			panic("schelling: " + field + " contains control characters")
+		}
+	}
+	return s
+}
+
+// ParseOptions parses comma-separated plurality options and rejects duplicates.
+func ParseOptions(csv string) []string {
+	rawParts := strings.Split(csv, ",")
+	if len(rawParts) < MinOptions || len(rawParts) > MaxOptions {
+		panic("schelling: options count must be between 2 and 5")
+	}
+	seen := make([]string, 0, len(rawParts))
+	opts := make([]string, 0, len(rawParts))
+	for _, part := range rawParts {
+		opt := CheckText(part, MaxOptionLen, "option")
+		low := strings.ToLower(opt)
+		for _, prev := range seen {
+			if prev == low {
+				panic("schelling: duplicate option")
+			}
+		}
+		seen = append(seen, low)
+		opts = append(opts, opt)
+	}
+	return opts
+}
+
+// ComputeCommit produces a domain-separated SHA-256 hex digest bound to player and roundID.
+func ComputeCommit(player address, roundID uint64, choice string, salt string) string {
+	if !player.IsValid() {
+		panic("schelling: invalid player address")
+	}
+	if roundID == 0 {
+		panic("schelling: roundID must be positive")
+	}
+	cleanChoice := CheckText(choice, MaxOptionLen, "choice")
+	if len(salt) < MinSaltLen || len(salt) > MaxSaltLen {
+		panic("schelling: salt must be 4-64 bytes")
+	}
+	for i := 0; i < len(salt); i++ {
+		b := salt[i]
+		if b < 0x20 || b == 0x7f {
+			panic("schelling: salt contains control characters")
+		}
+	}
+	payload := player.String() + "|" +
+		strconv.FormatUint(roundID, 10) + "|" +
+		strconv.Itoa(len(cleanChoice)) + ":" + cleanChoice + "|" +
+		salt
+	sum := sha256.Sum256([]byte(payload))
+	return hex.EncodeToString(sum[:])
+}
+
+// NormalizeHex64 validates and lowercases a 64-char SHA-256 hex string.
+func NormalizeHex64(raw string) string {
+	h := strings.ToLower(strings.TrimSpace(raw))
+	if len(h) != 64 {
+		panic("schelling: commitHash must be 64 hex chars")
+	}
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		isDigit := c >= '0' && c <= '9'
+		isHex := c >= 'a' && c <= 'f'
+		if !isDigit && !isHex {
+			panic("schelling: commitHash must be valid hex")
+		}
+	}
+	return h
+}
+
+// ParsePick parses an integer guess in [1, 100] for keynesian mode.
+func ParsePick(choice string) int64 {
+	s := strings.TrimSpace(choice)
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n < MinPick || n > MaxPick {
+		panic("schelling: keynesian pick must be an integer 1..100")
+	}
+	return n
+}
+
+// ScorePlurality returns all option labels tied for the highest vote count.
+func ScorePlurality(options []string, counts []int) ([]string, int) {
+	maxVotes := 0
+	for _, c := range counts {
+		if c > maxVotes {
+			maxVotes = c
+		}
+	}
+	if maxVotes == 0 {
+		return nil, 0
+	}
+	var winners []string
+	for i, c := range counts {
+		if c == maxVotes && i < len(options) {
+			winners = append(winners, options[i])
+		}
+	}
+	return winners, maxVotes
+}
+
+// ScoreKeynesian finds picks closest to 2/3 of the arithmetic mean using exact integer math.
+func ScoreKeynesian(picks []int64) ([]int64, int64) {
+	n := int64(len(picks))
+	if n == 0 {
+		return nil, 0
+	}
+	var sum int64
+	for _, p := range picks {
+		sum += p
+	}
+	targetX100 := (2 * sum * 100) / (3 * n)
+
+	denom := 3 * n
+	targetNum := 2 * sum
+	var minDist int64 = -1
+	var winners []int64
+
+	for _, p := range picks {
+		d := denom*p - targetNum
+		if d < 0 {
+			d = -d
+		}
+		if minDist < 0 || d < minDist {
+			minDist = d
+			winners = []int64{p}
+		} else if d == minDist {
+			seen := false
+			for _, w := range winners {
+				if w == p {
+					seen = true
+					break
+				}
+			}
+			if !seen {
+				winners = append(winners, p)
+			}
+		}
+	}
+	return winners, targetX100
+}
+'@
+
+Write-Clean "p\schelling\schelling_test.gno" @'
+package schelling
+
+import "testing"
+
+const testAlice = address("g1jg8mtutu9khhfwc4nxmuhcpftf0pajdhfvsqf5")
+
+func TestComputeCommitAndHex(t *testing.T) {
+	h1 := ComputeCommit(testAlice, 1, "Go", "secret123")
+	if len(h1) != 64 {
+		t.Fatalf("expected 64 hex chars, got %d", len(h1))
+	}
+	h2 := ComputeCommit(testAlice, 2, "Go", "secret123")
+	if h1 == h2 {
+		t.Fatal("expected distinct hashes across round IDs")
+	}
+	norm := NormalizeHex64("  " + h1 + "  ")
+	if norm != h1 {
+		t.Fatal("expected normalized hash to match")
+	}
+}
+
+func TestParseOptions(t *testing.T) {
+	opts := ParseOptions(" Alpha , Beta , Gamma ")
+	if len(opts) != 3 || opts[0] != "Alpha" || opts[2] != "Gamma" {
+		t.Fatalf("unexpected options: %v", opts)
+	}
+}
+
+func TestScorePlurality(t *testing.T) {
+	w, maxV := ScorePlurality([]string{"A", "B", "C"}, []int{2, 5, 5})
+	if maxV != 5 || len(w) != 2 || w[0] != "B" || w[1] != "C" {
+		t.Fatalf("unexpected plurality winners: %v (%d)", w, maxV)
+	}
+}
+
+func TestScoreKeynesian(t *testing.T) {
+	w, targetX100 := ScoreKeynesian([]int64{30, 60, 90})
+	if targetX100 != 4000 {
+		t.Fatalf("expected 4000, got %d", targetX100)
+	}
+	if len(w) != 1 || w[0] != 30 {
+		t.Fatalf("expected winner 30, got %v", w)
+	}
+}
+'@
+
+Write-Clean "r\medianhall\gnomod.toml" @'
+module = "gno.land/r/__ADDR__/medianhall"
+gno = "0.9"
+'@
+
+Write-Clean "r\medianhall\medianhall.gno" @'
+// Package medianhall runs commit-reveal Schelling-point consensus games on Gno.land.
+package medianhall
+
+import (
+	"chain"
+	"chain/banker"
+	"chain/runtime"
+	"strconv"
+	"strings"
+
+	"gno.land/p/__ADDR__/schelling"
+	"gno.land/p/nt/avl/v0"
+)
+
+// Realm configuration and scoring constants.
+const (
+	webPath = "/r/__ADDR__/medianhall"
+
+	MinWindowBlocks int64 = 2
+	MaxWindowBlocks int64 = 100_000
+
+	WinPoints           int64 = 100
+	ParticipationPoints int64 = 10
+)
+
+// Entry stores a single player's sealed commitment and revealed outcome in a round.
+type Entry struct {
+	CommitHex string
+	Revealed  bool
+	Choice    string
+	Won       bool
+}
+
+// Round holds the state and phase windows for a Schelling-point game round.
+type Round struct {
+	ID         uint64
+	Creator    address
+	Mode       string
+	Prompt     string
+	Options    []string
+	StartBlock int64
+	CommitEnd  int64
+	RevealEnd  int64
+	Settled    bool
+	TargetX100 int64
+	Winners    []string
+	Entries    *avl.Tree // address string -> *Entry
+	Counts     []int
+	RevealCnt  int
+}
+
+// Player tracks cumulative points and win streaks on the leaderboard.
+type Player struct {
+	Addr   address
+	Points int64
+	Wins   int64
+	Played int64
+	Streak int64
+	Best   int64
+}
+
+var (
+	rounds       = avl.NewTree()
+	players      = avl.NewTree()
+	nextRoundID  uint64 = 1
+	totalCommits uint64
+	totalReveals uint64
+)
+
+// OpenRound creates a new commit-reveal Schelling round and returns its ID.
+func OpenRound(cur realm, mode string, prompt string, optionsCsv string, commitBlocks int64, revealBlocks int64) uint64 {
+	if !cur.Previous().IsUserCall() {
+		panic("medianhall: direct user call required")
+	}
+	assertNoSend()
+
+	caller := cur.Previous().Address()
+	m := strings.ToLower(strings.TrimSpace(mode))
+	if m != schelling.ModePlurality && m != schelling.ModeKeynesian {
+		panic("medianhall: mode must be 'plurality' or 'keynesian'")
+	}
+	cleanPrompt := schelling.CheckText(prompt, schelling.MaxPromptLen, "prompt")
+
+	if commitBlocks < MinWindowBlocks || commitBlocks > MaxWindowBlocks {
+		panic("medianhall: commitBlocks out of range")
+	}
+	if revealBlocks < MinWindowBlocks || revealBlocks > MaxWindowBlocks {
+		panic("medianhall: revealBlocks out of range")
+	}
+
+	var opts []string
+	var counts []int
+	if m == schelling.ModePlurality {
+		opts = schelling.ParseOptions(optionsCsv)
+		counts = make([]int, len(opts))
+	} else if strings.TrimSpace(optionsCsv) != "" {
+		panic("medianhall: keynesian mode requires empty optionsCsv")
+	}
+
+	now := runtime.ChainHeight()
+	id := nextRoundID
+	nextRoundID++
+
+	r := &Round{
+		ID:         id,
+		Creator:    caller,
+		Mode:       m,
+		Prompt:     cleanPrompt,
+		Options:    opts,
+		StartBlock: now,
+		CommitEnd:  now + commitBlocks,
+		RevealEnd:  now + commitBlocks + revealBlocks,
+		Entries:    avl.NewTree(),
+		Counts:     counts,
+	}
+	rounds.Set(padID(id), r)
+
+	chain.Emit(
+		"RoundOpened",
+		"id", strconv.FormatUint(id, 10),
+		"mode", m,
+		"creator", caller.String(),
+		"commitEnd", strconv.FormatInt(r.CommitEnd, 10),
+		"revealEnd", strconv.FormatInt(r.RevealEnd, 10),
+	)
+	return id
+}
+
+// Commit locks a player's SHA-256 commitment during the commit phase.
+func Commit(cur realm, roundID uint64, commitHash string) {
+	if !cur.Previous().IsUserCall() {
+		panic("medianhall: direct user call required")
+	}
+	assertNoSend()
+
+	caller := cur.Previous().Address()
+	r := mustGetRound(roundID)
+	if runtime.ChainHeight() > r.CommitEnd {
+		panic("medianhall: commit phase has ended")
+	}
+	h := schelling.NormalizeHex64(commitHash)
+	if r.Entries.Has(caller.String()) {
+		panic("medianhall: already committed in this round")
+	}
+
+	r.Entries.Set(caller.String(), &Entry{CommitHex: h})
+	totalCommits++
+
+	chain.Emit(
+		"Committed",
+		"id", strconv.FormatUint(roundID, 10),
+		"player", caller.String(),
+	)
+}
+
+// Reveal opens a player's prior commitment during the reveal window.
+func Reveal(cur realm, roundID uint64, choice string, salt string) {
+	if !cur.Previous().IsUserCall() {
+		panic("medianhall: direct user call required")
+	}
+	assertNoSend()
+
+	caller := cur.Previous().Address()
+	r := mustGetRound(roundID)
+	now := runtime.ChainHeight()
+	if now <= r.CommitEnd {
+		panic("medianhall: reveal phase has not started")
+	}
+	if now > r.RevealEnd {
+		panic("medianhall: reveal phase has ended")
+	}
+
+	raw := r.Entries.Get(caller.String())
+	if raw == nil {
+		panic("medianhall: no commitment found for caller")
+	}
+	e := raw.(*Entry)
+	if e.Revealed {
+		panic("medianhall: already revealed")
+	}
+
+	cleanChoice := schelling.CheckText(choice, schelling.MaxOptionLen, "choice")
+	expected := schelling.ComputeCommit(caller, roundID, cleanChoice, salt)
+	if expected != e.CommitHex {
+		panic("medianhall: commitment hash mismatch")
+	}
+
+	if r.Mode == schelling.ModePlurality {
+		idx := findOptionIndex(r.Options, cleanChoice)
+		if idx < 0 {
+			panic("medianhall: choice is not a valid option")
+		}
+		r.Counts[idx]++
+	} else {
+		pick := schelling.ParsePick(cleanChoice)
+		cleanChoice = strconv.FormatInt(pick, 10)
+	}
+
+	e.Revealed = true
+	e.Choice = cleanChoice
+	r.RevealCnt++
+	totalReveals++
+
+	chain.Emit(
+		"Revealed",
+		"id", strconv.FormatUint(roundID, 10),
+		"player", caller.String(),
+		"choice", cleanChoice,
+	)
+}
+
+// Settle finalizes a round once the reveal phase ends and awards points.
+func Settle(cur realm, roundID uint64) {
+	if !cur.Previous().IsUserCall() {
+		panic("medianhall: direct user call required")
+	}
+	assertNoSend()
+
+	r := mustGetRound(roundID)
+	if r.Settled {
+		panic("medianhall: round already settled")
+	}
+	if runtime.ChainHeight() <= r.RevealEnd {
+		panic("medianhall: reveal phase has not ended")
+	}
+
+	r.Settled = true
+
+	if r.RevealCnt > 0 {
+		if r.Mode == schelling.ModePlurality {
+			winners, _ := schelling.ScorePlurality(r.Options, r.Counts)
+			r.Winners = winners
+		} else {
+			picks := make([]int64, 0, r.RevealCnt)
+			r.Entries.Iterate("", "", func(_ string, v any) bool {
+				e := v.(*Entry)
+				if e.Revealed {
+					picks = append(picks, schelling.ParsePick(e.Choice))
+				}
+				return false
+			})
+			winPicks, targetX100 := schelling.ScoreKeynesian(picks)
+			r.TargetX100 = targetX100
+			for _, wp := range winPicks {
+				r.Winners = append(r.Winners, strconv.FormatInt(wp, 10))
+			}
+		}
+
+		r.Entries.Iterate("", "", func(addrStr string, v any) bool {
+			e := v.(*Entry)
+			if !e.Revealed {
+				return false
+			}
+			p := getOrCreatePlayer(address(addrStr))
+			p.Played++
+			if containsStr(r.Winners, e.Choice) {
+				e.Won = true
+				p.Wins++
+				p.Points += WinPoints
+				p.Streak++
+				if p.Streak > p.Best {
+					p.Best = p.Streak
+				}
+			} else {
+				p.Points += ParticipationPoints
+				p.Streak = 0
+			}
+			return false
+		})
+	}
+
+	chain.Emit(
+		"RoundSettled",
+		"id", strconv.FormatUint(roundID, 10),
+		"reveals", strconv.Itoa(r.RevealCnt),
+		"winners", strings.Join(r.Winners, ","),
+	)
+}
+
+// PreviewCommit computes a commitment hash via read-only query before calling Commit.
+func PreviewCommit(player address, roundID uint64, choice string, salt string) string {
+	return schelling.ComputeCommit(player, roundID, choice, salt)
+}
+
+// GetRoundStatus returns the lifecycle phase for a round ID.
+func GetRoundStatus(roundID uint64) string {
+	r := mustGetRound(roundID)
+	return roundStatus(r, runtime.ChainHeight())
+}
+
+// GetPlayerStats returns (points, wins, played, streak, bestStreak) for an address.
+func GetPlayerStats(addr address) (int64, int64, int64, int64, int64) {
+	raw := players.Get(addr.String())
+	if raw == nil {
+		return 0, 0, 0, 0, 0
+	}
+	p := raw.(*Player)
+	return p.Points, p.Wins, p.Played, p.Streak, p.Best
+}
+
+func roundStatus(r *Round, now int64) string {
+	if r.Settled {
+		return "settled"
+	}
+	if now <= r.CommitEnd {
+		return "commit"
+	}
+	if now <= r.RevealEnd {
+		return "reveal"
+	}
+	return "ready_to_settle"
+}
+
+func mustGetRound(id uint64) *Round {
+	raw := rounds.Get(padID(id))
+	if raw == nil {
+		panic("medianhall: unknown round id")
+	}
+	return raw.(*Round)
+}
+
+func getOrCreatePlayer(addr address) *Player {
+	k := addr.String()
+	if raw := players.Get(k); raw != nil {
+		return raw.(*Player)
+	}
+	p := &Player{Addr: addr}
+	players.Set(k, p)
+	return p
+}
+
+func assertNoSend() {
+	if len(banker.OriginSend()) > 0 {
+		panic("medianhall: this function does not accept coins")
+	}
+}
+
+func findOptionIndex(opts []string, choice string) int {
+	for i, o := range opts {
+		if o == choice {
+			return i
+		}
+	}
+	return -1
+}
+
+func containsStr(items []string, target string) bool {
+	for _, s := range items {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
+
+func padID(id uint64) string {
+	s := strconv.FormatUint(id, 10)
+	for len(s) < 12 {
+		s = "0" + s
+	}
+	return s
+}
+'@
+
+Write-Clean "r\medianhall\render.gno" @'
+package medianhall
+
+import (
+	"chain/runtime"
+	"strconv"
+	"strings"
+
+	"gno.land/p/__ADDR__/schelling"
+	"gno.land/p/moul/txlink/v0"
+	"gno.land/p/nt/markdown/sanitize/v0"
+)
+
+const (
+	maxRoundsHome  = 20
+	maxTopPlayers  = 10
+	maxEntriesView = 50
+)
+
+// Render serves the native gnoweb Markdown interface for MedianHall.
+func Render(path string) string {
+	clean := strings.Trim(path, "/")
+	if clean == "" {
+		return renderHome()
+	}
+	if strings.HasPrefix(clean, "round/") {
+		idStr := strings.TrimPrefix(clean, "round/")
+		id, err := strconv.ParseUint(idStr, 10, 64)
+		if err != nil || id == 0 {
+			return "# MedianHall\n\nInvalid round ID.\n\n[Back to Hall](" + webPath + ")"
+		}
+		return renderRound(id)
+	}
+	return "# MedianHall\n\nPage not found.\n\n[Back to Hall](" + webPath + ")"
+}
+
+func renderHome() string {
+	var b strings.Builder
+	now := runtime.ChainHeight()
+
+	b.WriteString("# MedianHall\n\n")
+	b.WriteString("*On-Chain Commit-Reveal Schelling Point Game on Gno.land.*\n\n")
+	b.WriteString("Predict what the room will pick—not what you like. Commitments are sealed with SHA-256 until the reveal block, preventing copycat voting.\n\n")
+
+	pluralLink := txlink.NewLink("OpenRound").
+		AddArgs("mode", "plurality", "prompt", "", "optionsCsv", "Option A,Option B,Option C", "commitBlocks", "20", "revealBlocks", "20").URL()
+	keynesLink := txlink.NewLink("OpenRound").
+		AddArgs("mode", "keynesian", "prompt", "", "optionsCsv", "", "commitBlocks", "20", "revealBlocks", "20").URL()
+
+	b.WriteString("- **Block Height:** `" + strconv.FormatInt(now, 10) + "` | ")
+	b.WriteString("**Rounds:** " + strconv.Itoa(rounds.Size()) + " | ")
+	b.WriteString("**Commits:** " + strconv.FormatUint(totalCommits, 10) + " | ")
+	b.WriteString("**Reveals:** " + strconv.FormatUint(totalReveals, 10) + "\n")
+	b.WriteString("- **Actions:** [Open Plurality Round](" + pluralLink + ") | [Open Keynesian 2/3-Avg Round](" + keynesLink + ")\n\n")
+
+	b.WriteString("## Rounds\n\n")
+	if rounds.Size() == 0 {
+		b.WriteString("_No rounds opened yet. Use **Open Plurality Round** above to start the first round._\n\n")
+	} else {
+		b.WriteString("| ID | Mode | Prompt | Phase | Commits / Reveals | Result |\n")
+		b.WriteString("|---|---|---|---|---|---|\n")
+		shown := 0
+		rounds.ReverseIterate("", "", func(_ string, v any) bool {
+			if shown >= maxRoundsHome {
+				return true
+			}
+			r := v.(*Round)
+			idStr := strconv.FormatUint(r.ID, 10)
+			phase := roundStatus(r, now)
+			res := "-"
+			if r.Settled {
+				if len(r.Winners) == 0 {
+					res = "_no reveals_"
+				} else {
+					res = sanitize.TableCell(strings.Join(r.Winners, ", "))
+				}
+			}
+			b.WriteString("| [#" + idStr + "](" + webPath + ":round/" + idStr + ") | " +
+				r.Mode + " | " +
+				sanitize.TableCell(r.Prompt) + " | " +
+				phaseLabel(phase, r, now) + " | " +
+				strconv.Itoa(r.Entries.Size()) + " / " + strconv.Itoa(r.RevealCnt) + " | " +
+				res + " |\n")
+			shown++
+			return false
+		})
+		b.WriteString("\n")
+	}
+
+	b.WriteString("## Leaderboard (Top " + strconv.Itoa(maxTopPlayers) + ")\n\n")
+	renderLeaderboard(&b)
+	return b.String()
+}
+
+func renderRound(id uint64) string {
+	raw := rounds.Get(padID(id))
+	if raw == nil {
+		return "# MedianHall\n\nRound #" + strconv.FormatUint(id, 10) + " not found.\n\n[Back to Hall](" + webPath + ")"
+	}
+	r := raw.(*Round)
+	now := runtime.ChainHeight()
+	idStr := strconv.FormatUint(r.ID, 10)
+	phase := roundStatus(r, now)
+
+	var b strings.Builder
+	b.WriteString("# Round #" + idStr + ": " + sanitize.InlineText(r.Prompt) + "\n\n")
+	b.WriteString("[← Back to MedianHall](" + webPath + ")\n\n")
+	b.WriteString("- **Mode:** `" + r.Mode + "`\n")
+	b.WriteString("- **Creator:** `" + r.Creator.String() + "`\n")
+	b.WriteString("- **Phase:** " + phaseLabel(phase, r, now) + "\n")
+	b.WriteString("- **Blocks:** Start `" + strconv.FormatInt(r.StartBlock, 10) + "` → Commit ends `" +
+		strconv.FormatInt(r.CommitEnd, 10) + "` → Reveal ends `" + strconv.FormatInt(r.RevealEnd, 10) +
+		"` (now `" + strconv.FormatInt(now, 10) + "`)\n")
+
+	switch phase {
+	case "commit":
+		commitURL := txlink.NewLink("Commit").AddArgs("roundID", idStr, "commitHash", "").URL()
+		b.WriteString("- **Action:** [Submit Commitment](" + commitURL + ")\n\n")
+	case "reveal":
+		revealURL := txlink.NewLink("Reveal").AddArgs("roundID", idStr, "choice", "", "salt", "").URL()
+		b.WriteString("- **Action:** [Reveal Choice](" + revealURL + ")\n\n")
+	case "ready_to_settle":
+		settleURL := txlink.NewLink("Settle").AddArgs("roundID", idStr).URL()
+		b.WriteString("- **Action:** [Settle Round](" + settleURL + ")\n\n")
+	default:
+		b.WriteString("\n")
+	}
+
+	if r.Mode == schelling.ModePlurality {
+		b.WriteString("## Options\n\n")
+		b.WriteString("| Option | Revealed Votes |\n|---|---|\n")
+		for i, opt := range r.Options {
+			votes := "_sealed_"
+			if phase != "commit" {
+				votes = strconv.Itoa(r.Counts[i])
+			}
+			b.WriteString("| " + sanitize.TableCell(opt) + " | " + votes + " |\n")
+		}
+		b.WriteString("\n")
+	} else {
+		b.WriteString("## Keynesian Beauty Contest (1–100)\n\n")
+		if r.Settled && r.RevealCnt > 0 {
+			b.WriteString("- **2/3 Average Target:** **" + formatX100(r.TargetX100) + "**\n")
+			b.WriteString("- **Winning Pick(s):** **" + sanitize.InlineText(strings.Join(r.Winners, ", ")) + "**\n\n")
+		} else {
+			b.WriteString("Pick an integer `1..100`. Closest to `2/3` of the revealed average wins.\n\n")
+		}
+	}
+
+	b.WriteString("## Entries (" + strconv.Itoa(r.Entries.Size()) + ")\n\n")
+	if r.Entries.Size() == 0 {
+		b.WriteString("_No commits yet._\n")
+		return b.String()
+	}
+
+	b.WriteString("| Player | Status | Choice | Outcome |\n|---|---|---|---|\n")
+	shown := 0
+	r.Entries.Iterate("", "", func(addrStr string, v any) bool {
+		if shown >= maxEntriesView {
+			return true
+		}
+		e := v.(*Entry)
+		status := "committed"
+		choice := "_sealed_"
+		outcome := "-"
+		if e.Revealed {
+			status = "revealed"
+			choice = sanitize.TableCell(e.Choice)
+			if r.Settled {
+				if e.Won {
+					outcome = "WIN (+100)"
+				} else {
+					outcome = "revealed (+10)"
+				}
+			}
+		} else if r.Settled {
+			outcome = "unrevealed (0)"
+		}
+		b.WriteString("| `" + shortAddr(addrStr) + "` | " + status + " | " + choice + " | " + outcome + " |\n")
+		shown++
+		return false
+	})
+	return b.String()
+}
+
+func renderLeaderboard(b *strings.Builder) {
+	if players.Size() == 0 {
+		b.WriteString("_No settled rounds yet._\n")
+		return
+	}
+	list := make([]*Player, 0, players.Size())
+	players.Iterate("", "", func(_ string, v any) bool {
+		list = append(list, v.(*Player))
+		return false
+	})
+	for i := 1; i < len(list); i++ {
+		cur := list[i]
+		j := i - 1
+		for j >= 0 && playerBefore(cur, list[j]) {
+			list[j+1] = list[j]
+			j--
+		}
+		list[j+1] = cur
+	}
+
+	b.WriteString("| Rank | Player | Points | Wins / Played | Best Streak |\n")
+	b.WriteString("|---|---|---|---|---|\n")
+	limit := len(list)
+	if limit > maxTopPlayers {
+		limit = maxTopPlayers
+	}
+	for i := 0; i < limit; i++ {
+		p := list[i]
+		b.WriteString("| #" + strconv.Itoa(i+1) + " | `" + shortAddr(p.Addr.String()) + "` | **" +
+			strconv.FormatInt(p.Points, 10) + "** | " +
+			strconv.FormatInt(p.Wins, 10) + " / " + strconv.FormatInt(p.Played, 10) + " | " +
+			strconv.FormatInt(p.Best, 10) + " |\n")
+	}
+}
+
+func playerBefore(a, b *Player) bool {
+	if a.Points != b.Points {
+		return a.Points > b.Points
+	}
+	if a.Wins != b.Wins {
+		return a.Wins > b.Wins
+	}
+	return a.Addr.String() < b.Addr.String()
+}
+
+func phaseLabel(phase string, r *Round, now int64) string {
+	switch phase {
+	case "commit":
+		return "Commit (" + strconv.FormatInt(r.CommitEnd-now, 10) + " blks left)"
+	case "reveal":
+		return "Reveal (" + strconv.FormatInt(r.RevealEnd-now, 10) + " blks left)"
+	case "ready_to_settle":
+		return "Ready to Settle"
+	default:
+		return "Settled"
+	}
+}
+
+func formatX100(v int64) string {
+	whole := v / 100
+	frac := v % 100
+	fracStr := strconv.FormatInt(frac, 10)
+	if frac < 10 {
+		fracStr = "0" + fracStr
+	}
+	return strconv.FormatInt(whole, 10) + "." + fracStr
+}
+
+func shortAddr(s string) string {
+	if len(s) <= 14 {
+		return s
+	}
+	return s[:8] + "..." + s[len(s)-4:]
+}
+'@
+
+Write-Clean "r\medianhall\medianhall_test.gno" @'
+package medianhall
+
+import (
+	"chain"
+	"strings"
+	"testing"
+
+	"gno.land/p/__ADDR__/schelling"
+	"gno.land/p/nt/avl/v0"
+	"gno.land/p/nt/testutils/v0"
+	"gno.land/p/nt/uassert/v0"
+)
+
+var (
+	alice = testutils.TestAddress("mhalice")
+	bob   = testutils.TestAddress("mhbob")
+	carol = testutils.TestAddress("mhcarol")
+)
+
+func resetState() {
+	rounds = avl.NewTree()
+	players = avl.NewTree()
+	nextRoundID = 1
+	totalCommits = 0
+	totalReveals = 0
+}
+
+func TestPluralityRoundLifecycle(cur realm, t *testing.T) {
+	resetState()
+
+	testing.SetRealm(testing.NewUserRealm(alice))
+	id := OpenRound(cross(cur), "plurality", "Best Go stdlib pkg?", "net/http,encoding/json,sync", 5, 5)
+	uassert.Equal(t, uint64(1), id)
+	uassert.Equal(t, "commit", GetRoundStatus(id))
+
+	hAlice := schelling.ComputeCommit(alice, id, "sync", "saltA1")
+	hBob := schelling.ComputeCommit(bob, id, "sync", "saltB2")
+	hCarol := schelling.ComputeCommit(carol, id, "net/http", "saltC3")
+
+	testing.SetRealm(testing.NewUserRealm(alice))
+	Commit(cross(cur), id, hAlice)
+	testing.SetRealm(testing.NewUserRealm(bob))
+	Commit(cross(cur), id, hBob)
+	testing.SetRealm(testing.NewUserRealm(carol))
+	Commit(cross(cur), id, hCarol)
+
+	testing.SkipHeights(6)
+	uassert.Equal(t, "reveal", GetRoundStatus(id))
+
+	testing.SetRealm(testing.NewUserRealm(bob))
+	uassert.AbortsContains(t, cur, "hash mismatch", func() {
+		Reveal(cross(cur), id, "sync", "saltA1")
+	})
+
+	testing.SetRealm(testing.NewUserRealm(alice))
+	Reveal(cross(cur), id, "sync", "saltA1")
+	testing.SetRealm(testing.NewUserRealm(bob))
+	Reveal(cross(cur), id, "sync", "saltB2")
+	testing.SetRealm(testing.NewUserRealm(carol))
+	Reveal(cross(cur), id, "net/http", "saltC3")
+
+	testing.SkipHeights(6)
+	uassert.Equal(t, "ready_to_settle", GetRoundStatus(id))
+
+	testing.SetRealm(testing.NewUserRealm(alice))
+	Settle(cross(cur), id)
+	uassert.Equal(t, "settled", GetRoundStatus(id))
+
+	ptsA, winsA, playedA, streakA, _ := GetPlayerStats(alice)
+	ptsC, winsC, playedC, streakC, _ := GetPlayerStats(carol)
+	uassert.Equal(t, int64(100), ptsA)
+	uassert.Equal(t, int64(1), winsA)
+	uassert.Equal(t, int64(1), playedA)
+	uassert.Equal(t, int64(1), streakA)
+
+	uassert.Equal(t, int64(10), ptsC)
+	uassert.Equal(t, int64(0), winsC)
+	uassert.Equal(t, int64(1), playedC)
+	uassert.Equal(t, int64(0), streakC)
+}
+
+func TestKeynesianRoundAndSecurityGuards(cur realm, t *testing.T) {
+	resetState()
+
+	testing.SetRealm(testing.NewUserRealm(alice))
+	id := OpenRound(cross(cur), "keynesian", "Pick 1-100: 2/3 of average", "", 4, 4)
+
+	testing.SetRealm(testing.NewUserRealm(bob))
+	testing.SetOriginSend(chain.Coins{chain.NewCoin("ugnot", 1000)})
+	uassert.AbortsContains(t, cur, "does not accept coins", func() {
+		Commit(cross(cur), id, schelling.ComputeCommit(bob, id, "30", "saltB"))
+	})
+	testing.SetOriginSend(nil)
+
+	testing.SetRealm(testing.NewUserRealm(alice))
+	Commit(cross(cur), id, schelling.ComputeCommit(alice, id, "30", "saltA"))
+	testing.SetRealm(testing.NewUserRealm(bob))
+	Commit(cross(cur), id, schelling.ComputeCommit(bob, id, "60", "saltB"))
+	testing.SetRealm(testing.NewUserRealm(carol))
+	Commit(cross(cur), id, schelling.ComputeCommit(carol, id, "90", "saltC"))
+
+	testing.SkipHeights(5)
+	testing.SetRealm(testing.NewUserRealm(alice))
+	Reveal(cross(cur), id, "30", "saltA")
+	testing.SetRealm(testing.NewUserRealm(bob))
+	Reveal(cross(cur), id, "60", "saltB")
+	testing.SetRealm(testing.NewUserRealm(carol))
+	Reveal(cross(cur), id, "90", "saltC")
+
+	testing.SkipHeights(5)
+	testing.SetRealm(testing.NewUserRealm(alice))
+	Settle(cross(cur), id)
+
+	ptsA, _, _, _, _ := GetPlayerStats(alice)
+	uassert.Equal(t, int64(100), ptsA)
+}
+
+func TestRenderSanitizesMarkdown(cur realm, t *testing.T) {
+	resetState()
+
+	testing.SetRealm(testing.NewUserRealm(alice))
+	id := OpenRound(cross(cur), "plurality", "Test | [phish](https://evil.example)", "Yes | bad,No", 5, 5)
+	uassert.Equal(t, uint64(1), id)
+
+	home := Render("")
+	uassert.True(t, strings.Contains(home, "# MedianHall"))
+	uassert.False(t, strings.Contains(home, "[phish](https://evil.example)"))
+
+	detail := Render("round/1")
+	uassert.True(t, strings.Contains(detail, "# Round #1:"))
+	uassert.False(t, strings.Contains(detail, "[phish](https://evil.example)"))
+}
+'@
+
+Write-Host "`nGenerated all files cleanly at: $root" -ForegroundColor Green
+explorer.exe $root
